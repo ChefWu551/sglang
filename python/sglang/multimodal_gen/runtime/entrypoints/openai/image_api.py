@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import os
+import secrets
 import time
 from typing import Any, List, Literal, Optional
 
@@ -332,7 +333,7 @@ async def generations(
             output_file_name=f"{request_id}.{ext}",
             output_path=output_dir,
             num_frames=1,
-            seed=request.seed,
+            seed=request.seed if request.seed is not None else secrets.randbits(31),
             generator_device=request.generator_device,
             num_inference_steps=request.num_inference_steps,
             guidance_scale=request.guidance_scale,
@@ -461,7 +462,7 @@ async def edits(
     size: Optional[ImageSize] = Form(None),
     output_format: Optional[str] = Form(None),
     background: Optional[str] = Form("auto"),
-    seed: Optional[int] = Form(45),
+    seed: Optional[int] = Form(None),
     generator_device: Optional[str] = Form("cuda"),
     user: Optional[str] = Form(None),
     negative_prompt: Optional[str] = Form(None),
@@ -530,7 +531,7 @@ async def edits(
             output_file_name=f"{request_id}.{ext}",
             output_path=output_dir,
             image_path=input_paths,
-            seed=seed,
+            seed=seed if seed is not None else secrets.randbits(31),
             generator_device=generator_device,
             negative_prompt=negative_prompt,
             guidance_scale=guidance_scale,
