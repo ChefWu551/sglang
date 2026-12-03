@@ -30,9 +30,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutTrajectoryData,
 )
-from sglang.multimodal_gen.runtime.realtime.session import (
-    RealtimeSession,
-)
+from sglang.multimodal_gen.runtime.realtime.session import RealtimeSession
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     _sanitize_for_logging,
@@ -505,8 +503,13 @@ class OutputBatch:
     noise_pred: torch.Tensor | None = None
     peak_memory_mb: float = 0.0
     usage: dict[str, Any] | None = None
+    # Text result from multimodal understanding, transported without image saving.
+    chat_output: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
 
     def drop_payload_for_warmup(self) -> None:
+        self.chat_output = None
+        self.metadata = None
         self.output = None
         self.audio = None
         self.trajectory_timesteps = None

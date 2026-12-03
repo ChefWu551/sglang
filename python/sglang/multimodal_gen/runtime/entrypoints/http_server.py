@@ -20,9 +20,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai import image_api, video_ap
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VertexGenerateReqInput,
 )
-from sglang.multimodal_gen.runtime.entrypoints.openai.realtime import (
-    realtime_video_api,
-)
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime import realtime_video_api
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import build_sampling_params
 from sglang.multimodal_gen.runtime.entrypoints.post_training import (
     rollout_api,
@@ -429,9 +427,14 @@ def create_app(server_args: ServerArgs):
     app.include_router(health_router)
     app.include_router(vertex_router)
 
-    from sglang.multimodal_gen.runtime.entrypoints.openai import common_api, mesh_api
+    from sglang.multimodal_gen.runtime.entrypoints.openai import (
+        chat_api,
+        common_api,
+        mesh_api,
+    )
 
     app.include_router(common_api.router)
+    app.include_router(chat_api.router)
     app.include_router(image_api.router)
     app.include_router(video_api.router)
     app.include_router(realtime_video_api.router)

@@ -33,11 +33,7 @@ from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
 
 from .configuration_neo_chat import NEOChatConfig, NEOMoELLMConfig
 from .conversation import get_conv_template
-from .modeling_fm_modules import (
-    ConvDecoder,
-    FlowMatchingHead,
-    TimestepEmbedder,
-)
+from .modeling_fm_modules import ConvDecoder, FlowMatchingHead, TimestepEmbedder
 from .modeling_neo_vit import NEOVisionModel
 from .modeling_qwen3 import (
     Qwen3ForCausalLM,
@@ -1617,12 +1613,15 @@ class NEOChatModel(PreTrainedModel):
         system_message="",
         think_mode=False,
         seed=0,
+        return_generation_info=False,
     ):
         if _sp_world_size() > 1:
             raise NotImplementedError(
                 "SenseNova sequence parallelism currently supports t2i_generate "
                 "and it2i_generate, not interleaved generation."
             )
+        if type(max_images) is not int or max_images < 1:
+            raise ValueError("max_images must be a positive integer")
         self.img_context_token_id = tokenizer.convert_tokens_to_ids(IMG_CONTEXT_TOKEN)
         self.img_start_token_id = tokenizer.convert_tokens_to_ids(IMG_START_TOKEN)
         self.config.t_eps = t_eps
@@ -1754,7 +1753,7 @@ class NEOChatModel(PreTrainedModel):
 
         generated_text = ""
         generated_images = []
-        max_images = 10
+        finish_reason = "stop"
         img_count = 0
 
         next_token = torch.argmax(outputs_cond.logits[:, -1, :], dim=-1)
@@ -1806,10 +1805,12 @@ class NEOChatModel(PreTrainedModel):
                         print(remaining, end="", flush=True)
 
             if next_token.item() == eos_token_id or hit_max_tokens:
+                finish_reason = "text_limit" if hit_max_tokens else "stop"
                 break
 
             if next_token.item() == self.img_start_token_id:
                 if img_count >= max_images:
+                    finish_reason = "image_limit"
                     break
 
                 generated_text += "<image>"
@@ -2047,6 +2048,9 @@ class NEOChatModel(PreTrainedModel):
                 clear_flash_kv_cache(past_key_values_iu_cfg)
 
                 img_count += 1
+                if img_count >= max_images:
+                    finish_reason = "image_limit"
+                    break
 
                 # re-encode the generated image using the und-branch
                 pred_img = image_prediction[0].unsqueeze(0).to(torch.bfloat16)
@@ -2125,6 +2129,16 @@ class NEOChatModel(PreTrainedModel):
 
                 next_token = torch.argmax(outputs_cond.logits[:, -1, :], dim=-1)
 
+        if return_generation_info:
+            return (
+                generated_text,
+                generated_images,
+                {
+                    "finish_reason": finish_reason,
+                    "text_tokens": current_generated_tokens,
+                    "prompt_tokens": int(input_embeds_cond.shape[1]),
+                },
+            )
         return generated_text, generated_images
 
     @torch.no_grad()
@@ -3063,6 +3077,8 @@ class NEOChatModel(PreTrainedModel):
         IMG_END_TOKEN="</img>",
         IMG_CONTEXT_TOKEN="<IMG_CONTEXT>",
         verbose=False,
+        system_message=None,
+        return_generation_info=False,
     ):
         if _sp_world_size() > 1:
             raise NotImplementedError(
@@ -3078,10 +3094,12 @@ class NEOChatModel(PreTrainedModel):
         self.img_start_token_id = tokenizer.convert_tokens_to_ids(IMG_START_TOKEN)
 
         template = get_conv_template(self.template)
-        template.system_message = self.system_message
+        template.system_message = (
+            self.system_message if system_message is None else system_message
+        )
         eos_token_id = tokenizer.convert_tokens_to_ids(template.sep.strip())
 
-        history = [] if history is None else history
+        history = [] if history is None else list(history)
         for old_question, old_answer in history:
             template.append_message(template.roles[0], old_question)
             template.append_message(template.roles[1], old_answer)
@@ -3104,6 +3122,7 @@ class NEOChatModel(PreTrainedModel):
         model_inputs = tokenizer(query, return_tensors="pt")
         input_ids = model_inputs["input_ids"].to(self.device)
         attention_mask = model_inputs["attention_mask"].to(self.device)
+        generation_config = dict(generation_config)
         generation_config["eos_token_id"] = eos_token_id
         generation_output = self.generate(
             pixel_values=pixel_values,
@@ -3112,11 +3131,38 @@ class NEOChatModel(PreTrainedModel):
             attention_mask=attention_mask,
             **generation_config,
         )
+        completion_tokens = int(generation_output.shape[-1])
+        ended_with_eos = (
+            completion_tokens > 0 and generation_output[0, -1].item() == eos_token_id
+        )
         response = tokenizer.batch_decode(generation_output, skip_special_tokens=True)[
             0
         ]
-        response = response.split(template.sep.strip())[0].strip()
+        response = response.split(template.sep.strip())[0]
+        stop_hit = False
+        for stop in generation_config.get("stop_strings", []):
+            if stop in response:
+                response = response.split(stop, 1)[0]
+                stop_hit = True
+        response = response.strip()
         history.append((question, response))
+        if return_generation_info:
+            return (
+                response,
+                history,
+                {
+                    "prompt_tokens": int(input_ids.shape[-1]),
+                    "completion_tokens": completion_tokens,
+                    "finish_reason": (
+                        "length"
+                        if not ended_with_eos
+                        and not stop_hit
+                        and completion_tokens
+                        >= generation_config.get("max_new_tokens", 1024)
+                        else "stop"
+                    ),
+                },
+            )
         if return_history:
             return response, history
         else:

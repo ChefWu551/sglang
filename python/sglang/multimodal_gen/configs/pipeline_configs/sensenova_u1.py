@@ -97,7 +97,11 @@ class SenseNovaU1PipelineConfig(PipelineConfig):
 
     def supports_dynamic_batching_for_request(self, batch) -> bool:
         sampling_params = getattr(batch, "sampling_params", None)
-        return not bool(getattr(sampling_params, "think_mode", DEFAULT_THINK_MODE))
+        return (
+            getattr(sampling_params, "vqa_request", None) is None
+            and not bool(getattr(sampling_params, "think_mode", DEFAULT_THINK_MODE))
+            and not bool(getattr(sampling_params, "self_correction", False))
+        )
 
     def estimate_request_cost(self, batch) -> float:
         image_tokens = (int(batch.width) // RESOLUTION_ALIGNMENT) * (

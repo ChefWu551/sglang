@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -24,25 +25,24 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     has_sensenova_u1_explicit_size,
     resolve_sensenova_u1_edit_auto_size,
 )
+from sglang.multimodal_gen.configs.sensenova_u1_correction import correction_image_limit
+from sglang.multimodal_gen.configs.sensenova_u1_vqa import VQA_EXTRA_KEY
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_sp_group, get_tp_group
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.utils import (
+    SYSTEM_MESSAGE_FOR_GEN,
+    load_image_native,
     smart_resize,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
-    OutputBatch,
-    Req,
-)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.vision import load_image
 
 if TYPE_CHECKING:
-    from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
-        CacheDitConfig,
-    )
+    from sglang.multimodal_gen.runtime.cache.cache_dit_integration import CacheDitConfig
 
 logger = init_logger(__name__)
 
@@ -179,6 +179,8 @@ class SenseNovaU1GenerationOptions:
     cfg_interval: tuple[float, float] = DEFAULT_CFG_INTERVAL
     t_eps: float = DEFAULT_T_EPS
     think_mode: bool = DEFAULT_THINK_MODE
+    self_correction: bool = False
+    max_correction_rounds: int = 1
     img_cfg_scale: float = 1.0
     input_max_pixels: int | None = None
     do_resize: bool = True
@@ -197,6 +199,8 @@ class SenseNovaU1GenerationOptions:
             ),
             t_eps=float(extra.get("t_eps", DEFAULT_T_EPS)),
             think_mode=bool(extra.get("think_mode", DEFAULT_THINK_MODE)),
+            self_correction=extra.get("self_correction", False),
+            max_correction_rounds=extra.get("max_correction_rounds", 1),
             img_cfg_scale=float(extra.get("img_cfg_scale", 1.0)),
             input_max_pixels=(
                 None
@@ -444,7 +448,148 @@ class SenseNovaU1GenerationStage(PipelineStage):
     def role_affinity(self) -> RoleType:
         return RoleType.DENOISER
 
+    @torch.inference_mode()
+    def _forward_vqa(self, batch: Req) -> OutputBatch:
+        if get_sp_group().world_size > 1:
+            raise ValueError("SenseNova visual Q&A currently requires sp_degree=1")
+        # A previous image request may have installed generation-only wrappers.
+        # Understanding must run with the native transformer, then image requests
+        # can mount their own cache again through the existing lifecycle.
+        self._unmount_cache_dit()
+        request = batch.extra[VQA_EXTRA_KEY]
+        pixels, grids = [], []
+        for source in request["images"]:
+            image = load_image(source, convert_method=lambda image: image)
+            # Preserve the official VQA resize/normalization defaults, rather
+            # than applying the image-editing resolution budget.
+            pixel_values, grid_hw = load_image_native(image)
+            pixels.append(pixel_values.to(self.model.device, dtype=self.model.dtype))
+            grids.append(grid_hw.to(self.model.device))
+        config = dict(request["generation_config"])
+        if "stop_strings" in config:
+            config["tokenizer"] = self.tokenizer
+        # InputValidationStage supplies the same seed on every TP rank even
+        # when the client omits it. Sampling must not diverge across ranks.
+        seed = request["seed"] if request["seed"] is not None else batch.seeds[0]
+        device = self.model.device
+        devices = [] if device.type == "cpu" else [device.index or 0]
+        # HF generation samples from the device RNG. Restore it afterwards so
+        # this request's seed does not change subsequent image requests.
+        rng_context = (
+            torch.random.fork_rng(devices=devices, device_type=device.type)
+            if seed is not None
+            else nullcontext()
+        )
+        with (
+            rng_context,
+            set_forward_context(
+                current_timestep=0, attn_metadata=None, forward_batch=batch
+            ),
+        ):
+            if seed is not None:
+                torch.random.default_generator.manual_seed(seed)
+                if device.type != "cpu":
+                    torch.get_device_module(device.type).manual_seed(seed)
+            text, _, info = self.model.chat(
+                self.tokenizer,
+                torch.cat(pixels),
+                request["question"],
+                config,
+                history=request["history"],
+                return_history=True,
+                grid_hw=torch.cat(grids),
+                system_message=request["system_message"],
+                return_generation_info=True,
+            )
+        prompt_tokens = info["prompt_tokens"]
+        completion_tokens = info["completion_tokens"]
+        return OutputBatch(
+            chat_output={"text": text, "finish_reason": info["finish_reason"]},
+            usage={
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            metrics=batch.metrics,
+        )
+
+    @torch.inference_mode()
+    def _forward_self_correction(self, batch, options, edit_images, image_size):
+        max_images = correction_image_limit(
+            options.self_correction, options.max_correction_rounds
+        )
+        if get_sp_group().world_size > 1:
+            raise ValueError("SenseNova self-correction requires sp_degree=1")
+        if isinstance(batch.prompt, list) or batch.num_outputs_per_prompt != 1:
+            raise ValueError(
+                "SenseNova self-correction requires one prompt and one output"
+            )
+        if getattr(batch, "negative_prompt", None):
+            raise ValueError(
+                "SenseNova self-correction does not support negative_prompt"
+            )
+        if options.cfg_norm == "cfg_zero_star":
+            raise ValueError("SenseNova self-correction does not support cfg_zero_star")
+        if self._cache_dit_requested(batch):
+            raise ValueError(
+                "SenseNova self-correction does not support Cache-DiT yet; set enable_cache_dit=false"
+            )
+        self._unmount_cache_dit()
+        with set_forward_context(
+            current_timestep=0, attn_metadata=None, forward_batch=batch
+        ):
+            text, images, info = self.model.interleave_gen(
+                self.tokenizer,
+                batch.prompt,
+                images=edit_images,
+                image_size=image_size,
+                cfg_scale=float(batch.guidance_scale),
+                img_cfg_scale=options.img_cfg_scale,
+                cfg_norm=options.cfg_norm,
+                timestep_shift=options.timestep_shift,
+                enable_timestep_shift=options.enable_timestep_shift,
+                cfg_interval=options.cfg_interval,
+                num_steps=int(batch.num_inference_steps),
+                t_eps=options.t_eps,
+                think_mode=options.think_mode,
+                system_message=SYSTEM_MESSAGE_FOR_GEN,
+                seed=batch.seeds[0],
+                max_images=max_images,
+                return_generation_info=True,
+            )
+        if not images:
+            raise RuntimeError("SenseNova self-correction produced no image")
+        if len(images) > max_images:
+            raise RuntimeError("SenseNova self-correction exceeded its image limit")
+        logger.info(
+            "SenseNova self-correction generated %d/%d images; finish=%s; text=%s",
+            len(images),
+            max_images,
+            info["finish_reason"],
+            text,
+        )
+        return OutputBatch(
+            output=[_denorm_sensenova_output(images[-1])[0].contiguous()],
+            metrics=batch.metrics,
+            usage={
+                "prompt_tokens": info["prompt_tokens"],
+                "input_tokens": info["prompt_tokens"],
+            },
+            metadata={
+                "self_correction": {
+                    "generated_images": len(images),
+                    "max_images": max_images,
+                    "correction_rounds_used": len(images) - 1,
+                    "finish_reason": info["finish_reason"],
+                    "text": text,
+                    "text_tokens": info["text_tokens"],
+                }
+            },
+        )
+
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
+        if VQA_EXTRA_KEY in batch.extra:
+            return self._forward_vqa(batch)
         options = SenseNovaU1GenerationOptions.from_batch(batch)
 
         prompts = batch.prompt if isinstance(batch.prompt, list) else [batch.prompt]
@@ -501,6 +646,11 @@ class SenseNovaU1GenerationStage(PipelineStage):
                     "cfg_zero_star is only supported for SenseNova-U1 text-to-image, "
                     "not image editing."
                 )
+
+        if options.self_correction:
+            return self._forward_self_correction(
+                batch, options, edit_images, image_size
+            )
 
         guidance_profile = derive_guidance_profile(
             is_edit=bool(edit_images),

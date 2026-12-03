@@ -3,10 +3,13 @@
 import asyncio
 import base64
 import contextlib
+import dataclasses
+import json
 import os
 import secrets
 import time
-from typing import Any, List, Literal, Optional
+from types import SimpleNamespace
+from typing import Any, List, Literal, Optional, get_args
 
 from fastapi import (
     APIRouter,
@@ -83,6 +86,57 @@ def _image_request_model_kwargs(
 def _runtime_sampling_quality(quality: str | None) -> str | None:
     """Keep OpenAI's automatic default out of SGLang's sampling contract."""
     return None if quality in (None, "auto") else quality
+
+
+def _image_edit_model_kwargs(raw_form, sampling_params_cls) -> dict[str, Any]:
+    extra = dict(raw_form)
+    for container in ("extra_body", "extra_json", "extra_args", "extra_params"):
+        if container not in extra:
+            continue
+        if len(raw_form.getlist(container)) > 1:
+            raise HTTPException(400, f"{container} must appear at most once")
+        value = extra[container]
+        try:
+            parsed = json.loads(value) if isinstance(value, str) else value
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, f"{container} must be a JSON object") from exc
+        if not isinstance(parsed, dict):
+            raise HTTPException(400, f"{container} must be a JSON object")
+        extra[container] = parsed
+    request = SimpleNamespace(model_extra=extra)
+    kwargs = _image_request_model_kwargs(request, sampling_params_cls)
+    # These are shared image controls, already accepted by /generations.
+    for name in ("enable_cache_dit", "cache_dit_params"):
+        value = request_extra_value(request, name)
+        if value is not None:
+            kwargs[name] = value
+    field_types = {
+        item.name: item.type for item in dataclasses.fields(sampling_params_cls)
+    }
+    for name, value in kwargs.items():
+        if len(raw_form.getlist(name)) > 1:
+            raise HTTPException(400, f"{name} must appear at most once")
+        if isinstance(value, str):
+            field_type = field_types.get(name)
+            if field_type is str or str in get_args(field_type):
+                continue
+            try:
+                normalized = (
+                    value.lower() if value.lower() in ("true", "false") else value
+                )
+                kwargs[name] = json.loads(normalized)
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(400, f"{name} must be a JSON value") from exc
+    if (
+        kwargs.get("enable_cache_dit") is not None
+        and type(kwargs["enable_cache_dit"]) is not bool
+    ):
+        raise HTTPException(400, "enable_cache_dit must be a boolean")
+    if kwargs.get("cache_dit_params") is not None and not isinstance(
+        kwargs["cache_dit_params"], dict
+    ):
+        raise HTTPException(400, "cache_dit_params must be a JSON object")
+    return kwargs
 
 
 def _read_b64_for_paths(paths: list[str]) -> list[str]:
@@ -267,6 +321,8 @@ def _build_image_response_kwargs(
         )
 
     ret = add_common_data_to_response(ret, request_id=request_id, result=result)
+    if getattr(result, "metadata", None) is not None:
+        ret["metadata"] = result.metadata
     ret.setdefault("usage", {})["image_count"] = len(save_file_path_list)
     if output_tokens is not None:
         usage = ret["usage"]
@@ -489,6 +545,9 @@ async def edits(
     request_id = generate_request_id()
     server_args = get_global_server_args()
     # Resolve images from either `image` or `image[]`.
+    model_kwargs = _image_edit_model_kwargs(
+        await raw_request.form(), resolve_sampling_params_cls(server_args)
+    )
     # The OpenAI SDK sends `image[]` when a list is provided.
     images = image or image_array
     urls = url or url_array
@@ -546,6 +605,7 @@ async def edits(
             upscaling_model_path=upscaling_model_path,
             upscaling_scale=upscaling_scale,
             perf_dump_path=perf_dump_path,
+            **model_kwargs,
         )
         trace_headers = extract_trace_headers(raw_request.headers)
         batch = prepare_request(

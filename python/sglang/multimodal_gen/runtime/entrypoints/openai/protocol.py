@@ -65,6 +65,7 @@ class ImageResponse(BaseModel):
     peak_memory_mb: Optional[float] = None
     inference_time_s: Optional[float] = None
     usage: Optional[ImageUsage] = None
+    metadata: Optional[Dict[str, Any]] = None
 
 
 # Keep request schemas limited to OpenAI fields and stable cross-model SGLang

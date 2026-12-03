@@ -21,6 +21,11 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     has_sensenova_u1_explicit_size,
     resolve_sensenova_u1_edit_auto_size,
 )
+from sglang.multimodal_gen.configs.sensenova_u1_correction import correction_image_limit
+from sglang.multimodal_gen.configs.sensenova_u1_vqa import (
+    VQA_EXTRA_KEY,
+    lower_vqa_sampling_kwargs,
+)
 from sglang.multimodal_gen.runtime.utils.vision import load_image
 
 _PUBLIC_OVERRIDE_FIELDS = {
@@ -46,15 +51,27 @@ _PUBLIC_OVERRIDE_FIELDS = {
     "perf_dump_path",
     "enable_cache_dit",
     "cache_dit_params",
+    "self_correction",
+    "max_correction_rounds",
 }
 
 
 @dataclass
 class SenseNovaU1SamplingParams(SamplingParams):
     @classmethod
+    def lower_chat_request(cls, payload, server_args) -> dict[str, Any]:
+        return lower_vqa_sampling_kwargs(payload, server_args.sp_degree)
+
+    @classmethod
     def image_request_extra_fields(cls) -> frozenset[str]:
         return super().image_request_extra_fields() | frozenset(
-            {"profile", "profile_all_stages", "num_profiled_timesteps"}
+            {
+                "profile",
+                "profile_all_stages",
+                "num_profiled_timesteps",
+                "self_correction",
+                "max_correction_rounds",
+            }
         )
 
     data_type: DataType = field(default=DataType.IMAGE, init=False)
@@ -71,7 +88,11 @@ class SenseNovaU1SamplingParams(SamplingParams):
     enable_timestep_shift: bool = DEFAULT_ENABLE_TIMESTEP_SHIFT
     cfg_interval: tuple[float, float] = DEFAULT_CFG_INTERVAL
     t_eps: float = DEFAULT_T_EPS
+    # Internal payload lowered by the OpenAI chat endpoint, not an image option.
+    vqa_request: dict[str, Any] | None = None
     think_mode: bool = DEFAULT_THINK_MODE
+    self_correction: bool = False
+    max_correction_rounds: int = 1
     input_max_pixels: int | None = None
     do_resize: bool = True
     # Experimental CFG conditioning; None preserves the official empty prefix.
@@ -107,6 +128,8 @@ class SenseNovaU1SamplingParams(SamplingParams):
 
     def _adjust(self, server_args) -> None:
         super()._adjust(server_args)
+        if self.self_correction and (server_args.sp_degree or 1) > 1:
+            raise ValueError("SenseNova self-correction requires sp_degree=1")
         if self.image_path is None:
             return
         if has_sensenova_u1_explicit_size(getattr(self, "_explicit_fields", ())):
@@ -129,6 +152,24 @@ class SenseNovaU1SamplingParams(SamplingParams):
 
     def _validate(self) -> None:
         super()._validate()
+        correction_image_limit(self.self_correction, self.max_correction_rounds)
+        if self.self_correction:
+            if self.num_outputs_per_prompt != 1:
+                raise ValueError(
+                    "SenseNova self-correction requires one output per prompt"
+                )
+            if self.negative_prompt:
+                raise ValueError(
+                    "SenseNova self-correction does not support negative_prompt"
+                )
+            if self.cfg_norm == "cfg_zero_star":
+                raise ValueError(
+                    "SenseNova self-correction does not support cfg_zero_star"
+                )
+            if self.enable_cache_dit:
+                raise ValueError(
+                    "SenseNova self-correction does not support Cache-DiT yet"
+                )
         if (
             self.width % RESOLUTION_ALIGNMENT != 0
             or self.height % RESOLUTION_ALIGNMENT != 0
@@ -168,6 +209,8 @@ class SenseNovaU1SamplingParams(SamplingParams):
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()
+        if self.vqa_request is not None:
+            extra[VQA_EXTRA_KEY] = self.vqa_request
         extra[SENSENOVA_U1_REQUEST_EXTRA_KEY] = {
             "cfg_norm": self.cfg_norm,
             "timestep_shift": self.timestep_shift,
@@ -175,6 +218,8 @@ class SenseNovaU1SamplingParams(SamplingParams):
             "cfg_interval": tuple(self.cfg_interval),
             "t_eps": self.t_eps,
             "think_mode": self.think_mode,
+            "self_correction": self.self_correction,
+            "max_correction_rounds": self.max_correction_rounds,
             "img_cfg_scale": self.img_cfg_scale,
             "input_max_pixels": self.input_max_pixels,
             "do_resize": self.do_resize,
