@@ -28,7 +28,7 @@ internal composite frame is omitted from the response. Save all entries in
 
 ## 2. Model capabilities
 
-[Ming-Image Design](https://huggingface.co/inclusionAI/Ming-Image-0.1-Design)
+[Ming-Image Design](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design)
 generates images from text and edits a single reference image. It targets design
 assets, layouts, and transparent RGBA output. Use the prompt prefix
 `RGBA, 4-channel, transparent background` to request transparency; RGBA output
@@ -61,7 +61,7 @@ The original checkpoint directory layout is accepted without conversion.
 ## 3. Offline generation
 
 ```bash Design
-sglang generate --model-path inclusionAI/Ming-Image-0.1-Design \
+sglang generate --model-path inclusionAI/Ming-Image-0.2-Design \
   --prompt "A minimalist exhibition poster with a red geometric sculpture" \
   --height 1024 --width 1024 --save-output
 ```

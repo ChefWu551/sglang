@@ -153,7 +153,7 @@ export const config = {
       const model =
         s.mode === "layer"
           ? "inclusionAI/Ming-Image-0.2-Design-Layer"
-          : "inclusionAI/Ming-Image-0.1-Design";
+          : "inclusionAI/Ming-Image-0.2-Design";
       const flags = [`--model-path ${model}`];
       if (world > 1)
         flags.push(
@@ -192,7 +192,7 @@ export const config = {
       };
     },
   },
-  modelNames: { default: "inclusionAI/Ming-Image-0.1-Design" },
+  modelNames: { default: "inclusionAI/Ming-Image-0.2-Design" },
   placeholders: {
     HOST_IP: { target: "command", label: "Bind host", default: "0.0.0.0" },
     PORT: { target: "command", label: "Bind port", default: "30000" },

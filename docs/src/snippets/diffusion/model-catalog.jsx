@@ -30,6 +30,7 @@ export const DiffusionModelCatalog = ({ category }) => {
       name: "Ming-Image",
       modelIds: [
         "inclusionAI/Ming-Image-0.1-Design",
+        "inclusionAI/Ming-Image-0.2-Design",
         "inclusionAI/Ming-Image-0.1-Design-Layer",
         "inclusionAI/Ming-Image-0.2-Design-Layer",
       ],
