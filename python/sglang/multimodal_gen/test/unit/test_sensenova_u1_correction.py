@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,7 +41,13 @@ class CorrectionStageTests(unittest.TestCase):
         self.batch.num_outputs_per_prompt = 1
         self.batch.guidance_scale = 4.0
         self.batch.num_inference_steps = 50
-        self.stage._cache_dit_requested = Mock(return_value=False)
+        self.batch.sampling_params = SimpleNamespace(
+            enable_cache_dit=False, cache_dit_params=None
+        )
+        self.module.envs.SGLANG_CACHE_DIT_ENABLED = False
+        self.server_args = SimpleNamespace(enable_breakable_cuda_graph=False)
+        self.profile = SimpleNamespace(branch_count=2, has_separate_cfg=True)
+        self.module.derive_guidance_profile.return_value = self.profile
         self.options = self.module.SenseNovaU1GenerationOptions(
             self_correction=True, max_correction_rounds=2
         )
@@ -62,7 +69,11 @@ class CorrectionStageTests(unittest.TestCase):
 
     def generate(self, images=None):
         return self.stage._forward_self_correction(
-            self.batch, self.options, [] if images is None else images, (1024, 1024)
+            self.batch,
+            self.options,
+            [] if images is None else images,
+            (1024, 1024),
+            self.server_args,
         )
 
     def test_limit_and_last_image_selection(self):
@@ -77,6 +88,12 @@ class CorrectionStageTests(unittest.TestCase):
         self.assertEqual(info["generated_images"], 3)
         self.assertEqual(info["correction_rounds_used"], 2)
         self.assertEqual(info["finish_reason"], "image_limit")
+        self.assertEqual(info["npu_fia_images"], 0)
+
+    def test_fia_metadata_forwarded(self):
+        self.model.interleave_gen.return_value[2]["npu_fia_images"] = 3
+        info = self.generate().metadata["self_correction"]
+        self.assertEqual(info["npu_fia_images"], 3)
 
     def test_edit_references_are_forwarded_without_extra_generated_slots(self):
         references = [object(), object()]
@@ -122,12 +139,111 @@ class CorrectionStageTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "image limit"):
             self.generate()
 
-    def test_explicit_cache_request_is_not_silently_disabled(self):
-        self.stage._cache_dit_requested.return_value = True
-        with self.assertRaisesRegex(ValueError, "Cache-DiT"):
+    def configure_cache(self):
+        # Keep the actual stage mount/refresh lifecycle. Replace only the
+        # optional Cache-DiT integration and the native model computation.
+        integration = helpers.module_stub(
+            CACHE_DIT_DBCACHE_KEYS={"Fn_compute_blocks"},
+            CacheDitConfig=lambda **kwargs: SimpleNamespace(**kwargs),
+            cache_dit_env_defaults=lambda: {"Fn_compute_blocks": 1},
+            cache_dit_overrides_key=lambda overrides: tuple(sorted(overrides.items())),
+            resolve_cache_dit_request_overrides=lambda overrides: overrides or {},
+            refresh_context_on_transformer=Mock(),
+        )
+        self.model.language_model = SimpleNamespace(model=object())
+        self.stage._mount_cache_dit = Mock()
+
+        def unmount():
+            self.stage._cache_dit_enabled = False
+            self.stage._cache_dit_active_key = None
+            self.stage._cache_dit_active_config = None
+
+        self.stage._unmount_cache_dit.side_effect = unmount
+        patcher = patch.dict(
+            sys.modules,
+            {"sglang.multimodal_gen.runtime.cache.cache_dit_integration": integration},
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return integration
+
+    def test_cache_mount_first_image_refresh_each_later_image(self):
+        for enabled in (True, None):
+            with self.subTest(enabled=enabled):
+                integration = self.configure_cache()
+                self.batch.sampling_params.enable_cache_dit = enabled
+                self.batch.sampling_params.cache_dit_params = {"Fn_compute_blocks": 2}
+                self.module.envs.SGLANG_CACHE_DIT_ENABLED = True
+                self.stage._unmount_cache_dit.reset_mock()
+                response = self.model.interleave_gen.return_value
+
+                def native(*args, **kwargs):
+                    for _ in response[1]:
+                        kwargs["before_image_denoise"]()
+                    return response
+
+                self.model.interleave_gen.side_effect = native
+                info = self.generate().metadata["self_correction"]
+                self.assertTrue(info["cache_dit_requested"])
+                self.assertEqual(info["cache_dit_images"], 3)
+                self.stage._mount_cache_dit.assert_called_once()
+                self.assertEqual(
+                    integration.refresh_context_on_transformer.call_count, 2
+                )
+                config = self.stage._mount_cache_dit.call_args.kwargs["config"]
+                self.assertEqual(config.Fn_compute_blocks, 2)
+                self.assertTrue(
+                    self.stage._mount_cache_dit.call_args.kwargs["has_separate_cfg"]
+                )
+                for call in integration.refresh_context_on_transformer.call_args_list:
+                    self.assertEqual(call.args[1], 50)
+                    self.assertIs(call.kwargs["config"], config)
+                self.module.derive_guidance_profile.assert_called_with(
+                    is_edit=True, cfg_scale=4.0, img_cfg_scale=1.0
+                )
+                self.assertEqual(self.stage._unmount_cache_dit.call_count, 2)
+                self.assertFalse(self.stage._cache_dit_enabled)
+
+    def test_disabled_request_overrides_server_cache_default(self):
+        self.module.envs.SGLANG_CACHE_DIT_ENABLED = True
+        self.stage._mount_cache_dit = Mock()
+        info = self.generate().metadata["self_correction"]
+        self.assertFalse(info["cache_dit_requested"])
+        self.assertEqual(info["cache_dit_images"], 0)
+        self.assertIsNone(
+            self.model.interleave_gen.call_args.kwargs["before_image_denoise"]
+        )
+        self.stage._mount_cache_dit.assert_not_called()
+
+    def test_unsupported_cfg_schedule_falls_back_without_cache(self):
+        self.configure_cache()
+        self.batch.sampling_params.enable_cache_dit = True
+        self.profile.branch_count = 3
+        response = self.model.interleave_gen.return_value
+
+        def native(*args, **kwargs):
+            kwargs["before_image_denoise"]()
+            return response
+
+        self.model.interleave_gen.side_effect = native
+        info = self.generate().metadata["self_correction"]
+        self.assertTrue(info["cache_dit_requested"])
+        self.assertEqual(info["cache_dit_images"], 0)
+        self.stage._mount_cache_dit.assert_not_called()
+
+    def test_cache_cleaned_after_native_error(self):
+        self.configure_cache()
+        self.batch.sampling_params.enable_cache_dit = True
+
+        def native(*args, **kwargs):
+            kwargs["before_image_denoise"]()
+            raise RuntimeError("denoise failed")
+
+        self.model.interleave_gen.side_effect = native
+        with self.assertRaisesRegex(RuntimeError, "denoise failed"):
             self.generate()
-        self.model.interleave_gen.assert_not_called()
-        self.stage._unmount_cache_dit.assert_not_called()
+        self.assertEqual(self.stage._unmount_cache_dit.call_count, 2)
+        self.assertFalse(self.stage._cache_dit_enabled)
 
     def test_negative_prompt_is_not_silently_ignored(self):
         self.batch.negative_prompt = "blur"
@@ -205,6 +321,7 @@ class CorrectionLoopTests(unittest.TestCase):
                     append_message=Mock(),
                     get_prompt=lambda: "prompt",
                 )
+                before_image_denoise = Mock()
                 with (
                     patch.object(native, "_sp_world_size", return_value=1),
                     patch.object(native, "get_conv_template", return_value=template),
@@ -222,7 +339,9 @@ class CorrectionLoopTests(unittest.TestCase):
                         enable_timestep_shift=False,
                         max_images=limit,
                         return_generation_info=True,
+                        before_image_denoise=before_image_denoise,
                     )
+                self.assertEqual(before_image_denoise.call_count, limit)
                 self.assertEqual(len(images), limit)
                 self.assertEqual(info["finish_reason"], "image_limit")
                 self.assertEqual(model.extract_feature.call_count, limit - 1)
@@ -351,11 +470,15 @@ class CorrectionRequestTests(unittest.TestCase):
                 self.params_cls,
             )
 
+    def test_cache_can_be_enabled_with_self_correction(self):
+        params = self.params_cls(self_correction=True, enable_cache_dit=True)
+        self.assertTrue(params.self_correction)
+        self.assertTrue(params.enable_cache_dit)
+
     def test_invalid_combinations(self):
         for kwargs in (
             {"max_correction_rounds": 3},
             {"negative_prompt": "blur"},
-            {"enable_cache_dit": True},
             {"cfg_norm": "cfg_zero_star"},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):

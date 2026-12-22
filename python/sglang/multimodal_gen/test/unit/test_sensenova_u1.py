@@ -551,6 +551,20 @@ def test_sensenova_u1_randn_fallback_preserves_cpu_rng(monkeypatch):
     assert torch.equal(torch.get_rng_state(), rng_state)
 
 
+def test_sensenova_interleave_randn_fallback_keeps_continuous_stream(monkeypatch):
+    device = torch.device("cpu")
+    expected_stream = modeling_neo_chat._make_seeded_randn(device, 17)
+    expected = [expected_stream((2, 3), dtype=torch.float32) for _ in range(3)]
+    _force_generator_fallback(monkeypatch, "cpu")
+    global_state = torch.get_rng_state().clone()
+    stream = modeling_neo_chat._make_seeded_randn(device, 17)
+    actual = [stream((2, 3), dtype=torch.float32) for _ in range(3)]
+    for first, second in zip(expected, actual):
+        torch.testing.assert_close(first, second, rtol=0, atol=0)
+    assert not torch.equal(actual[0], actual[1])
+    assert torch.equal(torch.get_rng_state(), global_state)
+
+
 def test_sensenova_u1_randn_supports_per_sample_seeds():
     actual = _randn_with_seed(
         (2, 3, 4), device=torch.device("cpu"), dtype=torch.float32, seed=[7, 19]
@@ -953,6 +967,17 @@ def test_sensenova_u1_randn_fallback_preserves_device_rng(monkeypatch):
     second = _randn_with_seed((2, 3), device=device, dtype=torch.float32, seed=17)
 
     assert torch.equal(first, second)
+    assert torch.equal(torch.get_rng_state(), cpu_rng_state)
+    assert torch.equal(device_module.get_rng_state(device), device_rng_state)
+
+    # A correction request needs a continuous private stream, not identical
+    # noise for each image. Independently created streams must replay exactly.
+    streams = [modeling_neo_chat._make_seeded_randn(device, 17) for _ in range(2)]
+    first_round, second_round = [
+        [stream((2, 3), dtype=torch.float32) for _ in range(2)] for stream in streams
+    ]
+    assert not torch.equal(first_round[0], first_round[1])
+    assert all(torch.equal(a, b) for a, b in zip(first_round, second_round))
     assert torch.equal(torch.get_rng_state(), cpu_rng_state)
     assert torch.equal(device_module.get_rng_state(device), device_rng_state)
 
@@ -2383,6 +2408,34 @@ def test_sensenova_u1_real_cache_dit_wrapper_isolates_cfg_residuals():
         torch.testing.assert_close(
             denoise(20.0, "uncondition-1"), torch.tensor([[[30.0]]])
         )
+
+        # A correction review updates the AR prefix through native layers.
+        # Refresh must discard both old CFG residuals before the next image.
+        review = transformer(
+            torch.full((1, 1, 1), 7.0),
+            image_gen_indicators=torch.zeros(1, 1, dtype=torch.bool),
+            update_cache=True,
+            sensenova_marker="review",
+        )
+        torch.testing.assert_close(review, torch.tensor([[[14.0]]]))
+        assert transformer.used_native_layers[-1]
+        stage._maybe_enable_cache_dit(
+            batch,
+            _cache_dit_server_args(),
+            cfg_interval=(0.0, 1.0),
+            guidance_profile=SenseNovaGuidanceProfile.CONDITION_UNCONDITIONAL,
+        )
+
+        # The new round must fully compute its new warmup residuals (+3, +30),
+        # then reuse those rather than the first image's (+1, +10).
+        torch.testing.assert_close(denoise(3.0, "new-cond-0"), torch.tensor([[[6.0]]]))
+        torch.testing.assert_close(
+            denoise(30.0, "new-uncond-0"), torch.tensor([[[60.0]]])
+        )
+        torch.testing.assert_close(denoise(4.0, "new-cond-1"), torch.tensor([[[7.0]]]))
+        torch.testing.assert_close(
+            denoise(40.0, "new-uncond-1"), torch.tensor([[[70.0]]])
+        )
     finally:
         stage._unmount_cache_dit()
 
@@ -3047,6 +3100,161 @@ def test_sensenova_cache_dit_rejects_invalid_attention_before_mount(
     assert calls == {"enable": [], "disable": [], "refresh": []}
     assert not hasattr(transformer, "_sensenova_cache_dit_native_layers")
     assert not hasattr(transformer, "_sensenova_cache_dit_attention_type")
+
+
+def test_sensenova_interleave_npu_fia_uses_live_branch_lengths(monkeypatch):
+    caches = [
+        SimpleNamespace(length=length, layers=[SimpleNamespace()])
+        for length in (11, 7, 3)
+    ]
+    for cache in caches:
+        cache.get_seq_length = lambda cache=cache: cache.length
+    device = SimpleNamespace(type="npu")
+    events = []
+
+    def prepare(cache, *, current_len, batch_size, prefix_lengths=None):
+        lengths = None if prefix_lengths is None else prefix_lengths.tolist()
+        events.append(("prepare", lengths))
+        assert current_len == 16
+        assert batch_size == 1
+        cache.layers[0].flash_cache_layout = "BNSD" if lengths else "BSND"
+
+    def release(caches_arg, device_arg):
+        assert caches_arg is caches
+        assert device_arg is device
+        events.append(("release", None))
+
+    def clear(cache):
+        events.append(("clear", cache.length))
+
+    monkeypatch.setattr(modeling_neo_chat, "prepare_flash_kv_cache", prepare)
+    monkeypatch.setattr(modeling_neo_chat, "release_sensenova_npu_graphs", release)
+    monkeypatch.setattr(modeling_neo_chat, "clear_flash_kv_cache", clear)
+    monkeypatch.setenv("SGLANG_SENSENOVA_INTERLEAVE_NPU_FIA", "1")
+    with modeling_neo_chat._interleave_denoise_caches(
+        caches, image_token_num=16, device=device
+    ) as fia:
+        assert fia
+    assert events == [
+        ("prepare", [11]),
+        ("prepare", [7]),
+        ("prepare", [3]),
+        ("release", None),
+        ("clear", 11),
+        ("clear", 7),
+        ("clear", 3),
+    ]
+    # The review appends visual tokens to condition and text-uncondition only.
+    caches[0].length += 18
+    caches[1].length += 16
+    events.clear()
+    with pytest.raises(RuntimeError, match="denoise failed"):
+        with modeling_neo_chat._interleave_denoise_caches(
+            caches, image_token_num=16, device=device
+        ) as fia:
+            assert fia
+            raise RuntimeError("denoise failed")
+    assert events == [
+        ("prepare", [29]),
+        ("prepare", [23]),
+        ("prepare", [3]),
+        ("release", None),
+        ("clear", 29),
+        ("clear", 23),
+        ("clear", 3),
+    ]
+
+    monkeypatch.setenv("SGLANG_SENSENOVA_INTERLEAVE_NPU_FIA", "0")
+    events.clear()
+    with modeling_neo_chat._interleave_denoise_caches(
+        caches, image_token_num=16, device=device
+    ) as fia:
+        assert not fia
+    assert events[:3] == [("prepare", None)] * 3
+
+
+def test_sensenova_interleave_cpu_kv_cleanup_preserves_ar_storage():
+    keys = torch.randn(1, 2, 7, 4)
+    values = torch.randn_like(keys)
+    layer = SimpleNamespace(keys=keys, values=values)
+    cache = SimpleNamespace(layers=[layer], get_seq_length=lambda: 7)
+    with pytest.raises(RuntimeError, match="denoise failed"):
+        with modeling_neo_chat._interleave_denoise_caches(
+            (cache,), image_token_num=3, device=torch.device("cpu")
+        ) as fia:
+            assert not fia
+            assert layer.flash_cache_layout == "BSND"
+            assert layer.flash_k_cache.shape == (1, 10, 2, 4)
+            torch.testing.assert_close(layer.flash_k_cache[:, :7], keys.transpose(1, 2))
+            raise RuntimeError("denoise failed")
+    assert layer.keys is keys
+    assert layer.values is values
+    assert not hasattr(layer, "flash_k_cache")
+
+
+def test_sensenova_npu_graph_release_only_retires_matching_caches(monkeypatch):
+    cache, unrelated = object(), object()
+    key = (id(cache), "shape")
+    other_key = (id(unrelated), "shape")
+    layer = SimpleNamespace(
+        _sensenova_npu_graph_entries={key: object(), other_key: object()}
+    )
+    device = SimpleNamespace(type="npu")
+    calls = []
+
+    def sync(dev):
+        calls.append(dev)
+        assert key in layer._sensenova_npu_graph_entries
+
+    monkeypatch.setattr(modeling_qwen3, "_SENSENOVA_NPU_GRAPH_LAYERS", [layer])
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=sync), raising=False)
+    modeling_qwen3.release_sensenova_npu_graphs((cache,), device)
+    assert calls == [device]
+    assert set(layer._sensenova_npu_graph_entries) == {other_key}
+    modeling_qwen3.release_sensenova_npu_graphs((cache,), device)
+    assert calls == [device]
+
+
+@torch.no_grad()
+def test_sensenova_interleave_npu_fia_matches_sdpa_after_prefix_growth(monkeypatch):
+    if current_platform.device_type != "npu" or not torch.npu.is_available():
+        pytest.skip("Ascend NPU is required")
+    if not npu_fia_available():
+        pytest.skip("NPU FIA operator is unavailable")
+    monkeypatch.setenv("SGLANG_SENSENOVA_INTERLEAVE_NPU_FIA", "1")
+    device = torch.device("npu", 0)
+    # The native AR prefix keeps BNSD storage and grows after visual review.
+    layer = SimpleNamespace()
+    cache = SimpleNamespace(layers=[layer], get_seq_length=lambda: layer.keys.shape[2])
+    for length in (32, 96):
+        layer.keys = torch.randn(1, 2, length, 64, device=device, dtype=torch.bfloat16)
+        layer.values = torch.randn_like(layer.keys)
+        q = torch.randn(1, 4, 16, 64, device=device, dtype=torch.bfloat16)
+        current_k = torch.randn(1, 2, 16, 64, device=device, dtype=torch.bfloat16)
+        current_v = torch.randn_like(current_k)
+        with modeling_neo_chat._interleave_denoise_caches(
+            (cache,), image_token_num=16, device=device
+        ) as fia:
+            assert fia
+            assert layer.flash_actual_seq_lengths_kv == [length + 16]
+            layer.flash_k_cache[:, :, length:].copy_(current_k)
+            layer.flash_v_cache[:, :, length:].copy_(current_v)
+            actual = _flash_or_sdpa(
+                q,
+                layer.flash_k_cache,
+                layer.flash_v_cache,
+                actual_seq_lengths_kv=layer.flash_actual_seq_lengths_kv,
+                kv_padding_size=layer.flash_kv_padding_size,
+                input_layout="BNSD",
+            )
+            expected = _sdpa_attn_func(
+                q.transpose(1, 2).contiguous(),
+                layer.flash_k_cache.transpose(1, 2).contiguous(),
+                layer.flash_v_cache.transpose(1, 2).contiguous(),
+            )
+            torch.testing.assert_close(actual, expected, atol=0.04, rtol=0.04)
+        assert not hasattr(layer, "flash_k_cache")
+        assert cache.get_seq_length() == length
 
 
 def test_sensenova_sp_prefix_cache_keeps_native_storage(monkeypatch):

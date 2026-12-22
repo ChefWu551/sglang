@@ -88,7 +88,8 @@ With a U1.6 base checkpoint, both `/v1/images/generations` (JSON) and
 ```json
 {
   "self_correction": true,
-  "max_correction_rounds": 2
+  "max_correction_rounds": 2,
+  "enable_cache_dit": true
 }
 ```
 
@@ -110,13 +111,26 @@ send them as form fields or a JSON-encoded `extra_body` form field. The
 implementation follows the official `interleave_gen()` path and its generation
 system prompt. It does not call the independent visual-chat HTTP endpoint.
 
-The first version requires one prompt, one output, and `sp_degree=1`. It
-explicitly rejects nonempty `negative_prompt`, `cfg_zero_star`, and enabled
-Cache-DiT, including a server-wide Cache-DiT default (override it per request
-with `enable_cache_dit=false` in JSON or multipart). It never silently ignores these
-options. Requests with correction disabled retain the regular image path.
+Self-correction requires one prompt, one output, and `sp_degree=1`. It
+explicitly rejects nonempty `negative_prompt` and `cfg_zero_star`.
+Requests with correction disabled retain the regular image path.
 Native self-correction follows the request's inference-step count for every
 generated image; subsequent images are full generation passes.
+
+Cache-DiT can be enabled per request or inherited from the server's
+`SGLANG_CACHE_DIT_ENABLED` default. The first diffusion pass mounts the cache;
+subsequent passes refresh the diffusion residual context with the same DBCache
+settings after preparing the new prefix. Text and visual review forwards use
+native decoder layers, and the autoregressive KV cache is retained across
+rounds. The wrapper is removed after the correction request, including on
+inference errors. Existing Cache-DiT limitations remain: three CFG branches,
+timestep-gated multi-branch CFG, or breakable CUDA graphs disable Cache-DiT
+with a warning. Use the default full CFG interval and `img_cfg_scale=1.0`
+for two-branch acceleration. Per-request `enable_cache_dit=false` overrides
+the server default. Metadata fields `cache_dit_requested` and
+`cache_dit_images` report the effective request switch and the number of image
+passes with Cache-DiT mounted (not the number of cache hits). The combined path
+requires accelerator validation; cache reuse can affect text fidelity.
 
 The official showcase client reads the original prompts from your SenseNova-U1
 checkout, saves response metadata and final images, and checks the image cap:
@@ -131,6 +145,9 @@ python examples/usage/sensenova_u1_self_correction.py \
   --max-correction-rounds 1 \
   --baseline
 ```
+
+Add `--enable-cache-dit` to enable Cache-DiT for both the first-draft and
+corrected requests and check that it is mounted for every generated image.
 
 This uses the official SOUL poster prompt with seed 42 and 50 steps, without
 prompt enhancement or a distilled LoRA. Use `--task edit` for image editing. The edit
@@ -156,12 +173,36 @@ reports generated-image count and text, but not individual phase timings.
 Image API usage counts the final delivered image, not all internally generated
 images or the review text; do not use it as total internal compute accounting.
 
-The new paths use the loaded model's device and retain the existing NPU SDPA
-fallback, but neither visual chat nor self-correction has been validated on
-Ascend hardware. Interleaved generation currently does not supply the prefix
-length metadata required by the optimized NPU FIA cache path. Do not assume
-functional or performance parity with ordinary NPU image generation; validate
-image readback, incremental KV caching, and device RNG behavior separately.
+### Ascend NPU self-correction
+
+Interleaved generation prepares NPU FIA buffers with the live, unpadded prefix
+length of each CFG branch before every image. The original autoregressive KV
+cache remains intact for review. Temporary diffusion buffers and their NPU
+Graphs are released at each image boundary, including errors; Graph cleanup
+synchronizes only when captured entries exist. The request-local noise stream
+uses a native-device Generator where supported, otherwise saves/restores
+device RNG state between draws so later images use different, reproducible noise.
+
+`SGLANG_SENSENOVA_INTERLEAVE_NPU_FIA=0` disables FIA only for interleaved
+generation; the regular image path is unaffected. The default is enabled when
+the NPU operator is available; otherwise SDPA is used. This switch is useful
+for diagnosing operator-version or sequence-length issues on A2/A3 platforms.
+The response and worker log include `npu_fia_images`, the number of generated
+images for which FIA buffers were prepared (not a kernel invocation count).
+
+For initial NPU validation, keep `SGLANG_SENSENOVA_NPU_GRAPH=0`, compare
+Cache-DiT off/on using the same seed and then test Graph separately. Add
+`--enable-cache-dit --require-npu-fia` to the showcase client to require both
+accelerators' image-pass counters to match the returned image count.
+Neither the new NPU path nor the combination with Graph has been validated
+on Ascend hardware yet. Run the small NPU FIA/SDPA comparison and RNG tests
+on the target device before production use:
+
+```bash
+PYTHONPATH=python python -m pytest -q \
+  python/sglang/multimodal_gen/test/unit/test_sensenova_u1.py \
+  -k 'interleave or npu_graph_release or randn_fallback or real_cache_dit_wrapper_isolates'
+```
 
 ```bash
 python3 python/sglang/multimodal_gen/test/unit/test_sensenova_u1_correction.py

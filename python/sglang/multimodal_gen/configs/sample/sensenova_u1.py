@@ -166,10 +166,6 @@ class SenseNovaU1SamplingParams(SamplingParams):
                 raise ValueError(
                     "SenseNova self-correction does not support cfg_zero_star"
                 )
-            if self.enable_cache_dit:
-                raise ValueError(
-                    "SenseNova self-correction does not support Cache-DiT yet"
-                )
         if (
             self.width % RESOLUTION_ALIGNMENT != 0
             or self.height % RESOLUTION_ALIGNMENT != 0

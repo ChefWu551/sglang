@@ -514,7 +514,9 @@ class SenseNovaU1GenerationStage(PipelineStage):
         )
 
     @torch.inference_mode()
-    def _forward_self_correction(self, batch, options, edit_images, image_size):
+    def _forward_self_correction(
+        self, batch, options, edit_images, image_size, server_args: ServerArgs
+    ):
         max_images = correction_image_limit(
             options.self_correction, options.max_correction_rounds
         )
@@ -530,41 +532,81 @@ class SenseNovaU1GenerationStage(PipelineStage):
             )
         if options.cfg_norm == "cfg_zero_star":
             raise ValueError("SenseNova self-correction does not support cfg_zero_star")
-        if self._cache_dit_requested(batch):
-            raise ValueError(
-                "SenseNova self-correction does not support Cache-DiT yet; set enable_cache_dit=false"
-            )
+        cache_requested = self._cache_dit_requested(batch)
+        # Interleave uses the IT2I branch schedule even for a text-only
+        # initial prompt. Subsequent images always condition on prior images.
+        guidance_profile = derive_guidance_profile(
+            is_edit=True,
+            cfg_scale=float(batch.guidance_scale),
+            img_cfg_scale=options.img_cfg_scale,
+        )
+        # The first prefix must be built without state from earlier requests.
         self._unmount_cache_dit()
-        with set_forward_context(
-            current_timestep=0, attn_metadata=None, forward_batch=batch
-        ):
-            text, images, info = self.model.interleave_gen(
-                self.tokenizer,
-                batch.prompt,
-                images=edit_images,
-                image_size=image_size,
-                cfg_scale=float(batch.guidance_scale),
-                img_cfg_scale=options.img_cfg_scale,
-                cfg_norm=options.cfg_norm,
-                timestep_shift=options.timestep_shift,
-                enable_timestep_shift=options.enable_timestep_shift,
+        cached_images = 0
+
+        def prepare_image_cache():
+            nonlocal cached_images
+            # Mount for the first image; refresh the same configuration for
+            # each later image after its (changed) prefix has been prepared.
+            # Text/review forwards use native decoder layers while mounted.
+            self._maybe_enable_cache_dit(
+                batch,
+                server_args,
+                guidance_profile=guidance_profile,
                 cfg_interval=options.cfg_interval,
-                num_steps=int(batch.num_inference_steps),
-                t_eps=options.t_eps,
-                think_mode=options.think_mode,
-                system_message=SYSTEM_MESSAGE_FOR_GEN,
-                seed=batch.seeds[0],
-                max_images=max_images,
-                return_generation_info=True,
             )
+            if self._cache_dit_enabled:
+                cached_images += 1
+
+        try:
+            with set_forward_context(
+                current_timestep=0, attn_metadata=None, forward_batch=batch
+            ):
+                text, images, info = self.model.interleave_gen(
+                    self.tokenizer,
+                    batch.prompt,
+                    images=edit_images,
+                    image_size=image_size,
+                    cfg_scale=float(batch.guidance_scale),
+                    img_cfg_scale=options.img_cfg_scale,
+                    cfg_norm=options.cfg_norm,
+                    timestep_shift=options.timestep_shift,
+                    enable_timestep_shift=options.enable_timestep_shift,
+                    cfg_interval=options.cfg_interval,
+                    num_steps=int(batch.num_inference_steps),
+                    t_eps=options.t_eps,
+                    think_mode=options.think_mode,
+                    system_message=SYSTEM_MESSAGE_FOR_GEN,
+                    seed=batch.seeds[0],
+                    max_images=max_images,
+                    return_generation_info=True,
+                    before_image_denoise=(
+                        prepare_image_cache if cache_requested else None
+                    ),
+                )
+        except Exception:
+            if cache_requested:
+                try:
+                    self._unmount_cache_dit()
+                except Exception:
+                    logger.exception("Failed to clean up self-correction Cache-DiT")
+            raise
+        else:
+            if cache_requested:
+                self._unmount_cache_dit()
         if not images:
             raise RuntimeError("SenseNova self-correction produced no image")
         if len(images) > max_images:
             raise RuntimeError("SenseNova self-correction exceeded its image limit")
         logger.info(
-            "SenseNova self-correction generated %d/%d images; finish=%s; text=%s",
+            "SenseNova self-correction generated %d/%d images; "
+            "cache_dit_requested=%s; cache_dit_images=%d; npu_fia_images=%d; "
+            "finish=%s; text=%s",
             len(images),
             max_images,
+            cache_requested,
+            cached_images,
+            info.get("npu_fia_images", 0),
             info["finish_reason"],
             text,
         )
@@ -583,6 +625,9 @@ class SenseNovaU1GenerationStage(PipelineStage):
                     "finish_reason": info["finish_reason"],
                     "text": text,
                     "text_tokens": info["text_tokens"],
+                    "cache_dit_requested": cache_requested,
+                    "cache_dit_images": cached_images,
+                    "npu_fia_images": info.get("npu_fia_images", 0),
                 }
             },
         )
@@ -649,7 +694,7 @@ class SenseNovaU1GenerationStage(PipelineStage):
 
         if options.self_correction:
             return self._forward_self_correction(
-                batch, options, edit_images, image_size
+                batch, options, edit_images, image_size, server_args
             )
 
         guidance_profile = derive_guidance_profile(

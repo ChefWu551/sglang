@@ -2,6 +2,8 @@
 
 import contextlib
 import math
+import os
+from functools import partial
 from typing import ClassVar, List, Optional, Tuple, Union
 
 import torch.utils.checkpoint
@@ -40,6 +42,7 @@ from .modeling_qwen3 import (
     Qwen3RotaryEmbedding,
     create_block_causal_mask,
     npu_fia_available,
+    release_sensenova_npu_graphs,
 )
 from .modeling_qwen3_moe import Qwen3MoeForCausalLM
 from .utils import SYSTEM_MESSAGE_FOR_GEN, load_image_native
@@ -219,6 +222,54 @@ def clear_flash_kv_cache(past_key_values):
             delattr(layer, "flash_cache_layout")
 
 
+@contextlib.contextmanager
+def _interleave_denoise_caches(caches, *, image_token_num, device):
+    """Prepare one image's temporary KV buffers and retire its NPU graphs.
+
+    Interleaved generation is single-image and has no padding in the AR prefix.
+    Its actual prefix grows after each visual review; derive lengths from each
+    branch's live cache, not from the original prompt or another CFG branch.
+    """
+    enable_fia = device.type == "npu" and os.getenv(
+        "SGLANG_SENSENOVA_INTERLEAVE_NPU_FIA", "1"
+    ).strip().lower() not in {"0", "false", "off", "no"}
+    try:
+        for cache in caches:
+            prefix_kwargs = {}
+            if enable_fia and cache is not None:
+                prefix_kwargs["prefix_lengths"] = torch.tensor(
+                    [cache.get_seq_length()], dtype=torch.long, device="cpu"
+                )
+            prepare_flash_kv_cache(
+                cache,
+                current_len=image_token_num,
+                batch_size=1,
+                **prefix_kwargs,
+            )
+        # Count prepared FIA buffers, not actual fused-attention invocations.
+        # All branches have unpadded prefixes; no CUDA path is changed.
+        fia_prepared = enable_fia and all(
+            cache is not None
+            and bool(cache.layers)
+            and all(
+                getattr(layer, "flash_cache_layout", None) == "BNSD"
+                for layer in cache.layers
+            )
+            for cache in caches
+        )
+        yield fia_prepared
+    finally:
+        # NPU Graph entries retain captured tensors, including old KV buffers.
+        # Drop only graphs belonging to this image before clearing the buffers;
+        # the original AR cache (keys/values) must survive for visual review.
+        try:
+            if device.type == "npu":
+                release_sensenova_npu_graphs(caches, device)
+        finally:
+            for cache in caches:
+                clear_flash_kv_cache(cache)
+
+
 def optimized_scale(positive_flat, negative_flat):
     # Force the divisor computation to float32 regardless of the surrounding
     # autocast (the squared-norm/division is what we don't want in fp16/bf16).
@@ -304,27 +355,59 @@ def _randn_with_seed(shape, *, device, dtype, seed: int | list[int]) -> torch.Te
             ],
             dim=0,
         )
-    try:
-        generator = torch.Generator(device)
-    except (RuntimeError, TypeError):
-        device = torch.device(device)
-        if device.type == "cpu":
-            with torch.random.fork_rng(devices=[]):
-                torch.default_generator.manual_seed(seed)
-                return torch.randn(shape, device=device, dtype=dtype)
+    return _make_seeded_randn(device, seed)(shape, dtype=dtype)
 
-        device_module = torch.get_device_module(device)
-        with torch.random.fork_rng(devices=[device], device_type=device.type):
-            device_context = (
-                device_module.device(device)
-                if hasattr(device_module, "device")
-                else contextlib.nullcontext()
+
+def _make_seeded_randn(device, seed: int):
+    """Create a request-local random stream, including devices without Generator.
+
+    The fallback saves/restores the process RNG for each draw while retaining
+    the private stream state between draws. In particular, successive images
+    within one correction request must not restart from the same seed.
+    """
+    device = torch.device(device)
+    try:
+        generator = torch.Generator(device).manual_seed(seed)
+    except (RuntimeError, TypeError):
+        if device.type == "cpu":
+            fork_rng = partial(torch.random.fork_rng, devices=[])
+            device_context = contextlib.nullcontext
+            manual_seed = torch.default_generator.manual_seed
+            get_state = torch.default_generator.get_state
+            set_state = torch.default_generator.set_state
+        else:
+            device_module = torch.get_device_module(device)
+            fork_rng = partial(
+                torch.random.fork_rng, devices=[device], device_type=device.type
             )
-            with device_context:
-                device_module.manual_seed(seed)
-            return torch.randn(shape, device=device, dtype=dtype)
-    generator.manual_seed(seed)
-    return torch.randn(shape, device=device, dtype=dtype, generator=generator)
+            device_context = (
+                partial(device_module.device, device)
+                if hasattr(device_module, "device")
+                else contextlib.nullcontext
+            )
+            manual_seed = device_module.manual_seed
+            get_state = partial(device_module.get_rng_state, device)
+            set_state = partial(device_module.set_rng_state, device=device)
+
+        rng_state = None
+
+        def randn(shape, *, dtype):
+            nonlocal rng_state
+            with fork_rng(), device_context():
+                if rng_state is None:
+                    manual_seed(seed)
+                else:
+                    set_state(rng_state)
+                result = torch.randn(shape, device=device, dtype=dtype)
+                rng_state = get_state().clone()
+                return result
+
+        return randn
+
+    def randn(shape, *, dtype):
+        return torch.randn(shape, device=device, dtype=dtype, generator=generator)
+
+    return randn
 
 
 def _randn_with_generators(
@@ -1614,6 +1697,7 @@ class NEOChatModel(PreTrainedModel):
         think_mode=False,
         seed=0,
         return_generation_info=False,
+        before_image_denoise=None,
     ):
         if _sp_world_size() > 1:
             raise NotImplementedError(
@@ -1755,10 +1839,11 @@ class NEOChatModel(PreTrainedModel):
         generated_images = []
         finish_reason = "stop"
         img_count = 0
+        npu_fia_images = 0
 
         next_token = torch.argmax(outputs_cond.logits[:, -1, :], dim=-1)
 
-        generator = torch.Generator(self.device).manual_seed(seed)
+        randn = _make_seeded_randn(self.device, seed)
         while True:
             # text generation
             gen_tokens = []
@@ -1867,11 +1952,9 @@ class NEOChatModel(PreTrainedModel):
                     if self.noise_scale_mode == "dynamic_sqrt":
                         noise_scale = math.sqrt(noise_scale)
                 noise_scale = min(noise_scale, self.noise_scale_max_value)
-                image_prediction = noise_scale * torch.randn(
+                image_prediction = noise_scale * randn(
                     (1, 3, image_size[1], image_size[0]),
-                    device=device,
                     dtype=outputs_cond.logits.dtype,
-                    generator=generator,
                 )
 
                 past_key_values_cond_cfg = past_key_values_cond
@@ -1882,170 +1965,174 @@ class NEOChatModel(PreTrainedModel):
                 attention_mask_text_uncondition = {"full_attention": None}
                 attention_mask_img_uncondition = {"full_attention": None}
 
-                prepare_flash_kv_cache(
-                    past_key_values_cond_cfg,
-                    current_len=token_h * token_w,
-                    batch_size=1,
-                )
-                prepare_flash_kv_cache(
-                    past_key_values_tu_cfg,
-                    current_len=token_h * token_w,
-                    batch_size=1,
-                )
-                prepare_flash_kv_cache(
-                    past_key_values_iu_cfg,
-                    current_len=token_h * token_w,
-                    batch_size=1,
-                )
-
-                timesteps = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
-                if enable_timestep_shift:
-                    timesteps = self._apply_time_schedule(
-                        timesteps, token_h * token_w, timestep_shift
-                    )
-
-                step_iter = range(num_steps)
-                if verbose:
-                    try:
-                        from tqdm import tqdm as _tqdm
-
-                        step_iter = _tqdm(
-                            step_iter,
-                            desc=f"image {img_count + 1} ({image_size[0]}x{image_size[1]})",
-                            total=num_steps,
-                            leave=False,
-                        )
-                    except ImportError:
-                        pass
-                for step_i in step_iter:
-                    t = timesteps[step_i]
-                    t_next = timesteps[step_i + 1]
-
-                    z = self.patchify(image_prediction, self.patch_size * merge_size)
-                    image_input = self.patchify(
-                        image_prediction, self.patch_size, channel_first=True
-                    )
-                    image_embeds = self.extract_feature(
-                        image_input.view(1 * grid_h * grid_w, -1),
-                        gen_model=True,
-                        grid_hw=gen_grid_hw,
-                    ).view(1, token_h * token_w, -1)
-                    t_expanded = t.expand(token_h * token_w)
-                    timestep_embeddings = self.fm_modules["timestep_embedder"](
-                        t_expanded
-                    ).view(1, token_h * token_w, -1)
-                    if self.add_noise_scale_embedding:
-                        noise_scale_tensor = torch.full_like(
-                            t_expanded, noise_scale / self.noise_scale_max_value
-                        )
-                        noise_embeddings = self.fm_modules["noise_scale_embedder"](
-                            noise_scale_tensor
-                        ).view(1, token_h * token_w, -1)
-                        timestep_embeddings += noise_embeddings
-                    image_embeds = image_embeds + timestep_embeddings
-
-                    use_cfg = (
-                        t > cfg_interval[0] and t < cfg_interval[1]
-                    ) or cfg_interval[0] == 0
-                    out_cond = self._t2i_predict_v(
-                        image_embeds,
-                        indexes_image_condition,
-                        attention_mask_condition,
+                with _interleave_denoise_caches(
+                    (
                         past_key_values_cond_cfg,
-                        t,
-                        z,
-                        image_token_num=token_h * token_w,
-                        timestep_embeddings=timestep_embeddings,
-                        image_size=image_size,
-                    )
-                    if not use_cfg:
-                        v_pred = out_cond
-                    elif cfg_scale == 1 and img_cfg_scale == 1:
-                        v_pred = out_cond
-                    elif img_cfg_scale == 1:
-                        out_img_cond = self._t2i_predict_v(
-                            image_embeds,
-                            indexes_image_text_uncondition,
-                            attention_mask_text_uncondition,
-                            past_key_values_tu_cfg,
-                            t,
-                            z,
-                            image_token_num=token_h * token_w,
-                            timestep_embeddings=timestep_embeddings,
-                            image_size=image_size,
+                        past_key_values_tu_cfg,
+                        past_key_values_iu_cfg,
+                    ),
+                    image_token_num=token_h * token_w,
+                    device=device,
+                ) as fia_prepared:
+                    timesteps = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
+                    if enable_timestep_shift:
+                        timesteps = self._apply_time_schedule(
+                            timesteps, token_h * token_w, timestep_shift
                         )
-                        v_pred = out_img_cond + cfg_scale * (out_cond - out_img_cond)
-                    elif cfg_scale == img_cfg_scale:
-                        out_uncond = self._t2i_predict_v(
-                            image_embeds,
-                            indexes_image_img_uncondition,
-                            attention_mask_img_uncondition,
-                            past_key_values_iu_cfg,
-                            t,
-                            z,
-                            image_token_num=token_h * token_w,
-                            timestep_embeddings=timestep_embeddings,
-                            image_size=image_size,
-                        )
-                        v_pred = out_uncond + cfg_scale * (out_cond - out_uncond)
-                    else:
-                        out_img_cond = self._t2i_predict_v(
-                            image_embeds,
-                            indexes_image_text_uncondition,
-                            attention_mask_text_uncondition,
-                            past_key_values_tu_cfg,
-                            t,
-                            z,
-                            image_token_num=token_h * token_w,
-                            timestep_embeddings=timestep_embeddings,
-                            image_size=image_size,
-                        )
-                        out_uncond = self._t2i_predict_v(
-                            image_embeds,
-                            indexes_image_img_uncondition,
-                            attention_mask_img_uncondition,
-                            past_key_values_iu_cfg,
-                            t,
-                            z,
-                            image_token_num=token_h * token_w,
-                            timestep_embeddings=timestep_embeddings,
-                            image_size=image_size,
-                        )
-                        v_pred = (
-                            out_uncond
-                            + cfg_scale * (out_cond - out_img_cond)
-                            + img_cfg_scale * (out_img_cond - out_uncond)
-                        )
-                    if cfg_scale > 1 or img_cfg_scale > 1 and use_cfg:
-                        if cfg_norm == "global":
-                            norm_v_condition = torch.norm(
-                                out_cond, dim=(1, 2), keepdim=True
-                            )
-                            norm_v_cfg = torch.norm(v_pred, dim=(1, 2), keepdim=True)
-                            scale = (norm_v_condition / (norm_v_cfg + 1e-8)).clamp(
-                                min=0, max=1.0
-                            )
-                            v_pred = v_pred * scale
-                        elif cfg_norm == "channel":
-                            norm_v_condition = torch.norm(
-                                out_cond, dim=-1, keepdim=True
-                            )
-                            norm_v_cfg = torch.norm(v_pred, dim=-1, keepdim=True)
-                            scale = (norm_v_condition / (norm_v_cfg + 1e-8)).clamp(
-                                min=0, max=1.0
-                            )
-                            v_pred = v_pred * scale
 
-                    z = z + (t_next - t) * v_pred
-                    image_prediction = self.unpatchify(
-                        z, self.patch_size * merge_size, image_size[1], image_size[0]
-                    )
+                    step_iter = range(num_steps)
+                    if verbose:
+                        try:
+                            from tqdm import tqdm as _tqdm
+
+                            step_iter = _tqdm(
+                                step_iter,
+                                desc=f"image {img_count + 1} ({image_size[0]}x{image_size[1]})",
+                                total=num_steps,
+                                leave=False,
+                            )
+                        except ImportError:
+                            pass
+                    # Each image has a new conditioning prefix. Reset diffusion
+                    # residual state at this boundary, not the autoregressive KV
+                    # caches that carry the conversation and previous images.
+                    if before_image_denoise is not None:
+                        before_image_denoise()
+                    for step_i in step_iter:
+                        t = timesteps[step_i]
+                        t_next = timesteps[step_i + 1]
+
+                        z = self.patchify(
+                            image_prediction, self.patch_size * merge_size
+                        )
+                        image_input = self.patchify(
+                            image_prediction, self.patch_size, channel_first=True
+                        )
+                        image_embeds = self.extract_feature(
+                            image_input.view(1 * grid_h * grid_w, -1),
+                            gen_model=True,
+                            grid_hw=gen_grid_hw,
+                        ).view(1, token_h * token_w, -1)
+                        t_expanded = t.expand(token_h * token_w)
+                        timestep_embeddings = self.fm_modules["timestep_embedder"](
+                            t_expanded
+                        ).view(1, token_h * token_w, -1)
+                        if self.add_noise_scale_embedding:
+                            noise_scale_tensor = torch.full_like(
+                                t_expanded, noise_scale / self.noise_scale_max_value
+                            )
+                            noise_embeddings = self.fm_modules["noise_scale_embedder"](
+                                noise_scale_tensor
+                            ).view(1, token_h * token_w, -1)
+                            timestep_embeddings += noise_embeddings
+                        image_embeds = image_embeds + timestep_embeddings
+
+                        use_cfg = (
+                            t > cfg_interval[0] and t < cfg_interval[1]
+                        ) or cfg_interval[0] == 0
+                        out_cond = self._t2i_predict_v(
+                            image_embeds,
+                            indexes_image_condition,
+                            attention_mask_condition,
+                            past_key_values_cond_cfg,
+                            t,
+                            z,
+                            image_token_num=token_h * token_w,
+                            timestep_embeddings=timestep_embeddings,
+                            image_size=image_size,
+                        )
+                        if not use_cfg:
+                            v_pred = out_cond
+                        elif cfg_scale == 1 and img_cfg_scale == 1:
+                            v_pred = out_cond
+                        elif img_cfg_scale == 1:
+                            out_img_cond = self._t2i_predict_v(
+                                image_embeds,
+                                indexes_image_text_uncondition,
+                                attention_mask_text_uncondition,
+                                past_key_values_tu_cfg,
+                                t,
+                                z,
+                                image_token_num=token_h * token_w,
+                                timestep_embeddings=timestep_embeddings,
+                                image_size=image_size,
+                            )
+                            v_pred = out_img_cond + cfg_scale * (
+                                out_cond - out_img_cond
+                            )
+                        elif cfg_scale == img_cfg_scale:
+                            out_uncond = self._t2i_predict_v(
+                                image_embeds,
+                                indexes_image_img_uncondition,
+                                attention_mask_img_uncondition,
+                                past_key_values_iu_cfg,
+                                t,
+                                z,
+                                image_token_num=token_h * token_w,
+                                timestep_embeddings=timestep_embeddings,
+                                image_size=image_size,
+                            )
+                            v_pred = out_uncond + cfg_scale * (out_cond - out_uncond)
+                        else:
+                            out_img_cond = self._t2i_predict_v(
+                                image_embeds,
+                                indexes_image_text_uncondition,
+                                attention_mask_text_uncondition,
+                                past_key_values_tu_cfg,
+                                t,
+                                z,
+                                image_token_num=token_h * token_w,
+                                timestep_embeddings=timestep_embeddings,
+                                image_size=image_size,
+                            )
+                            out_uncond = self._t2i_predict_v(
+                                image_embeds,
+                                indexes_image_img_uncondition,
+                                attention_mask_img_uncondition,
+                                past_key_values_iu_cfg,
+                                t,
+                                z,
+                                image_token_num=token_h * token_w,
+                                timestep_embeddings=timestep_embeddings,
+                                image_size=image_size,
+                            )
+                            v_pred = (
+                                out_uncond
+                                + cfg_scale * (out_cond - out_img_cond)
+                                + img_cfg_scale * (out_img_cond - out_uncond)
+                            )
+                        if cfg_scale > 1 or img_cfg_scale > 1 and use_cfg:
+                            if cfg_norm == "global":
+                                norm_v_condition = torch.norm(
+                                    out_cond, dim=(1, 2), keepdim=True
+                                )
+                                norm_v_cfg = torch.norm(
+                                    v_pred, dim=(1, 2), keepdim=True
+                                )
+                                scale = (norm_v_condition / (norm_v_cfg + 1e-8)).clamp(
+                                    min=0, max=1.0
+                                )
+                                v_pred = v_pred * scale
+                            elif cfg_norm == "channel":
+                                norm_v_condition = torch.norm(
+                                    out_cond, dim=-1, keepdim=True
+                                )
+                                norm_v_cfg = torch.norm(v_pred, dim=-1, keepdim=True)
+                                scale = (norm_v_condition / (norm_v_cfg + 1e-8)).clamp(
+                                    min=0, max=1.0
+                                )
+                                v_pred = v_pred * scale
+
+                        z = z + (t_next - t) * v_pred
+                        image_prediction = self.unpatchify(
+                            z,
+                            self.patch_size * merge_size,
+                            image_size[1],
+                            image_size[0],
+                        )
 
                 generated_images.append(image_prediction)
-
-                clear_flash_kv_cache(past_key_values_cond_cfg)
-                clear_flash_kv_cache(past_key_values_tu_cfg)
-                clear_flash_kv_cache(past_key_values_iu_cfg)
+                npu_fia_images += int(fia_prepared)
 
                 img_count += 1
                 if img_count >= max_images:
@@ -2137,6 +2224,7 @@ class NEOChatModel(PreTrainedModel):
                     "finish_reason": finish_reason,
                     "text_tokens": current_generated_tokens,
                     "prompt_tokens": int(input_embeds_cond.shape[1]),
+                    "npu_fia_images": npu_fia_images,
                 },
             )
         return generated_text, generated_images

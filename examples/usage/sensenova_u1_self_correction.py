@@ -39,6 +39,16 @@ def main():
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--enable-cache-dit",
+        action="store_true",
+        help="Accelerate each image's diffusion and verify the server mounted Cache-DiT.",
+    )
+    parser.add_argument(
+        "--require-npu-fia",
+        action="store_true",
+        help="Require the server to prepare NPU FIA buffers for every generated image.",
+    )
+    parser.add_argument(
         "--max-correction-rounds", type=int, choices=(0, 1, 2), default=2
     )
     parser.add_argument(
@@ -105,7 +115,7 @@ def main():
                     "num_inference_steps": args.steps,
                     "guidance_scale": 4.0,
                     "seed": args.seed,
-                    "enable_cache_dit": False,
+                    "enable_cache_dit": args.enable_cache_dit,
                 },
             )
             if task == "generate":
@@ -133,6 +143,16 @@ def main():
             count = info["generated_images"]
             if not 1 <= count <= rounds + 1 <= 3:
                 raise RuntimeError(f"Invalid generated image count: {count}")
+            if args.enable_cache_dit and info.get("cache_dit_images") != count:
+                raise RuntimeError(
+                    "Cache-DiT was not enabled for every generated image: "
+                    f"{info.get('cache_dit_images')}/{count}"
+                )
+            if args.require_npu_fia and info.get("npu_fia_images") != count:
+                raise RuntimeError(
+                    "NPU FIA was not prepared for every generated image: "
+                    f"{info.get('npu_fia_images')}/{count}"
+                )
             if len(response.data) != 1:
                 raise RuntimeError("Expected exactly one final returned image")
             output = run / f"{sample['id']}-{label}.png"

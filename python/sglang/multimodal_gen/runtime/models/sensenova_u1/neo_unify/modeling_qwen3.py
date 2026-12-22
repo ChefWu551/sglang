@@ -91,6 +91,28 @@ def _sensenova_npu_graph_enabled() -> bool:
     )
 
 
+def release_sensenova_npu_graphs(past_key_values, device: torch.device) -> None:
+    """Release graphs capturing the per-image KV buffers before replacing them."""
+    if device.type != "npu":
+        return
+    cache_ids = {id(cache) for cache in past_key_values if cache is not None}
+    entries = []
+    for layer in list(_SENSENOVA_NPU_GRAPH_LAYERS):
+        for key in layer._sensenova_npu_graph_entries:
+            if key[0] in cache_ids:
+                entries.append((layer, key))
+    if not entries:
+        return
+
+    # Replay/capture can enqueue asynchronous work against the old buffers.
+    # Synchronize once per image (not per layer/step) before releasing graphs.
+    try:
+        torch.npu.synchronize(device)
+    finally:
+        for layer, key in entries:
+            layer._sensenova_npu_graph_entries.pop(key, None)
+
+
 def _linear_output(module: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     """Run either a torch or SGLang linear layer and return only its output."""
     output = module(hidden_states)
@@ -2083,7 +2105,6 @@ class Qwen3Model(Qwen3PreTrainedModel):
         image_only: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPast:
-
         # assert position_ids is not None
         # assert cache_position is not None
         # assert past_key_values is not None
